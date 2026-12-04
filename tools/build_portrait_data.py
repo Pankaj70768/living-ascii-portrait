@@ -2,13 +2,12 @@ import argparse
 import os
 import json
 import math
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
 import numpy as np
 from scipy import ndimage
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_IMG_PATH = os.path.join(BASE_DIR, 'assets', 'portrait.jpg')
-DEFAULT_PREVIEW_DIR = os.path.join(BASE_DIR, 'preview')
 OUT_JS = os.path.join(BASE_DIR, 'portrait-data.js')
 
 COLS = 220
@@ -64,7 +63,7 @@ def poly_mask(w, h, poly):
     return np.array(m, dtype=float) / 255.0
 
 
-parser = argparse.ArgumentParser(description='Generate ASCII portrait data JS from a portrait image.')
+parser = argparse.ArgumentParser(description='Generate colorful ASCII portrait data JS from a portrait image.')
 parser.add_argument('--image', default=DEFAULT_IMG_PATH, help='Path to input portrait image')
 parser.add_argument('--preview-dir', default=None, help='Optional directory to save ASCII and mask preview PNGs')
 args = parser.parse_args()
@@ -103,6 +102,28 @@ sil_core_soft_pad = ndimage.gaussian_filter(sil_core_pad, sigma=4.0)
 mask_pad = np.clip(0.35 * sil_soft_pad + 0.65 * sil_core_soft_pad, 0.0, 1.0)
 mask_pad[sil_soft_pad < 0.05] = 0.0
 mask = mask_pad[:H, :]
+
+# Build adaptive 64-color tint palette directly from masked portrait colors
+vivid_canvas = ImageEnhance.Color(canvas).enhance(1.16)
+rgb_arr = np.array(vivid_canvas, dtype=float)
+max_c = np.maximum(rgb_arr.max(axis=2, keepdims=True), 1.0)
+tint_arr = np.clip((rgb_arr / max_c) * 255.0, 0, 255).astype(np.uint8)
+
+fg_pixels = tint_arr[mask > 0.5]
+side = int(math.sqrt(len(fg_pixels)))
+fg_img = Image.fromarray(fg_pixels[:side * side].reshape(side, side, 3), 'RGB')
+q_img = fg_img.quantize(colors=62, method=Image.Quantize.MEDIANCUT)
+pal_flat = q_img.getpalette()[:62 * 3]
+palette = [[int(pal_flat[i * 3]), int(pal_flat[i * 3 + 1]), int(pal_flat[i * 3 + 2])] for i in range(62)]
+
+# Index 62: eyelid/forehead skin tint for natural blinking; Index 63: crisp white eye sclera/catchlight
+skin_patch = rgb_arr[155:168, 520:540].mean(axis=(0, 1))
+skin_tint = np.clip((skin_patch / max(skin_patch.max(), 1.0)) * 255.0, 0, 255).astype(int).tolist()
+SKIN_COLOR_IDX = len(palette)
+palette.append(skin_tint)
+SCLERA_COLOR_IDX = len(palette)
+palette.append([255, 252, 250])
+pal_np = np.array(palette[:62], dtype=float)
 
 FACE_POLY = [
     (532, 134), (576, 136), (610, 162), (612, 202), (602, 238),
@@ -209,6 +230,9 @@ for r in range(ROWS):
         else:
             region = R_HAIR
 
+        cell_rgb = rgb_arr[y0:y1, x0:x1].mean(axis=(0, 1))
+        is_lip = (region == R_FACE) and (cell_rgb[0] > cell_rgb[1] * 1.45) and (cell_rgb[0] > 95)
+
         if region == R_HAIR:
             strand_hp = max(0.0, val_raw - val_det) * 2.8
             v = max(0.0, (raw_v - 10.0) * 1.45 + strand_hp)
@@ -219,13 +243,15 @@ for r in range(ROWS):
             threshold = -1.0
         elif region == R_FACE:
             hp = (val_raw - val_det) * 1.65
-            norm = max(0.0, min(1.0, (raw_v + hp - 36.0) / 195.0))
-            v = (norm ** 1.12) * 255.0
+            norm = max(0.0, min(1.0, (raw_v + hp - 32.0) / 190.0))
+            v = (norm ** 1.05) * 255.0
+            if is_lip:
+                v = min(255.0, v + 52.0)
             threshold = 8.0
         else:
             hp = (val_raw - val_det) * 2.1
-            norm = max(0.0, min(1.0, (raw_v + hp - 28.0) / 215.0))
-            v = (norm ** 1.18) * 245.0
+            norm = max(0.0, min(1.0, (raw_v + hp - 26.0) / 210.0))
+            v = (norm ** 1.12) * 248.0
             threshold = 10.0
 
         v *= min(1.0, m_val * 1.25)
@@ -267,7 +293,11 @@ for r in range(ROWS):
             extra['edge'] = is_edge
 
         idx = 0 if v < 10 else min(len(RAMP) - 1, max(1, int((v / 255.0) ** 1.04 * (len(RAMP) - 1))))
-        lum = int(min(255, 0 if v < 10 else (44 + v * 0.83)))
+        lum = int(min(255, 0 if v < 10 else (56 + v * 0.80)))
+
+        # Quantize cell RGB tint to nearest palette index
+        cell_tint = (cell_rgb / max(cell_rgb.max(), 1.0)) * 255.0
+        color_idx = int(np.argmin(((pal_np - cell_tint) ** 2).sum(axis=1)))
 
         if region in (R_EYE_L, R_EYE_R):
             u_int = int(round(extra['u'] * 100))
@@ -276,11 +306,15 @@ for r in range(ROWS):
             u_int = extra.get('edge', 0)
             v_int = 0
 
-        cells.append([c, r, idx, lum, region, int(round(hw * 100)), hs, hz, u_int, v_int])
+        cells.append([c, r, idx, lum, region, int(round(hw * 100)), hs, hz, u_int, v_int, color_idx])
         region_counts[region] += 1
 
         if idx > 0:
-            pdraw.text((c * sx_p, r * sy_p), RAMP[idx], fill=(lum, lum, lum), font=font)
+            tr, tg, tb = palette[color_idx]
+            tint_y = (0.299 * tr + 0.587 * tg + 0.114 * tb) / 255.0
+            scale_l = min(1.0, (lum / 255.0) / max(0.55, tint_y ** 0.45))
+            col = (int(tr * scale_l), int(tg * scale_l), int(tb * scale_l))
+            pdraw.text((c * sx_p, r * sy_p), RAMP[idx], fill=col, font=font)
 
         colors = {
             R_HAIR: (40, 140, 255) if hz in (0, 1, 2) else (0, 220, 220),
@@ -306,6 +340,9 @@ payload = {
     'srcW': W,
     'srcH': H,
     'ramp': RAMP,
+    'palette': palette,
+    'skinColorIdx': SKIN_COLOR_IDX,
+    'scleraColorIdx': SCLERA_COLOR_IDX,
     'faceCenter': [528 / W, 212 / H],
     'eyes': {
         'left': {'cx': EYE_L['cx'] / W, 'cy': EYE_L['cy'] / H, 'rx': EYE_L['rx'] / W, 'ry': EYE_L['ry'] / H},
@@ -315,11 +352,12 @@ payload = {
 }
 
 with open(OUT_JS, 'w', encoding='utf-8') as f:
-    f.write('// Auto-generated from portrait image (220x92 grid)\n')
+    f.write('// Auto-generated colorful ASCII portrait data (220x92 grid)\n')
     f.write('window.PORTRAIT_DATA = ')
     json.dump(payload, f, separators=(',', ':'))
     f.write(';\n')
 
 print('Total cells exported:', len(cells))
 print('Region breakdown:', region_counts)
+print('Palette size:', len(palette))
 print('JS size (KB):', round(os.path.getsize(OUT_JS) / 1024, 1))

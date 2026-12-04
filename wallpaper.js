@@ -43,21 +43,43 @@
   const canvas = document.getElementById('wallpaper');
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
-  // Offscreen lightweight bloom canvas (1/4 resolution) for subtle silver-white highlight glow
+  // Offscreen lightweight bloom canvas (1/4 resolution) for subtle color-matched highlight glow
   const glowCanvas = document.createElement('canvas');
   const glowCtx = glowCanvas.getContext('2d', { alpha: true });
 
-  // Monochrome / cool-silver palette buckets (16 levels, pure black background)
-  const BUCKETS = 16;
-  const PALETTE = new Array(BUCKETS);
-  for (let i = 0; i < BUCKETS; i++) {
-    const t = i / (BUCKETS - 1);
-    const v = Math.round(32 + t * 223);
-    // Very subtle cool-silver sheen on brightest highlights while remaining crisp monochrome
-    const r = Math.min(255, Math.round(v * (0.97 + 0.03 * t)));
-    const g = Math.min(255, Math.round(v * (0.985 + 0.015 * t)));
-    const b = Math.min(255, Math.round(v + (t > 0.65 ? (t - 0.65) * 10 : 0)));
-    PALETTE[i] = `rgb(${r},${g},${b})`;
+  // Adaptive color + luminance palette buckets (zero per-frame string allocation)
+  const RAW_PALETTE = Array.isArray(DATA.palette) && DATA.palette.length > 0
+    ? DATA.palette
+    : [[245, 248, 255]];
+  const COLOR_COUNT = RAW_PALETTE.length;
+  const SKIN_COLOR_IDX = typeof DATA.skinColorIdx === 'number' ? DATA.skinColorIdx : 0;
+  const SCLERA_COLOR_IDX = typeof DATA.scleraColorIdx === 'number' ? DATA.scleraColorIdx : COLOR_COUNT - 1;
+  const LUM_BUCKETS = 12;
+  const TOTAL_BUCKETS = COLOR_COUNT * LUM_BUCKETS;
+  const PALETTE = new Array(TOTAL_BUCKETS);
+  const GLOW_PALETTE = new Array(COLOR_COUNT);
+
+  for (let c = 0; c < COLOR_COUNT; c++) {
+    const tr = RAW_PALETTE[c][0];
+    const tg = RAW_PALETTE[c][1];
+    const tb = RAW_PALETTE[c][2];
+    const tintY = (0.299 * tr + 0.587 * tg + 0.114 * tb) / 255;
+    const denom = Math.max(0.55, Math.pow(tintY, 0.45));
+
+    for (let l = 0; l < LUM_BUCKETS; l++) {
+      const t = l / (LUM_BUCKETS - 1);
+      const lumVal = 34 + t * 221;
+      const scaleL = Math.min(1, (lumVal / 255) / denom);
+      const r = Math.min(255, Math.round(tr * scaleL));
+      const g = Math.min(255, Math.round(tg * scaleL));
+      const b = Math.min(255, Math.round(tb * scaleL));
+      PALETTE[c * LUM_BUCKETS + l] = `rgb(${r},${g},${b})`;
+    }
+
+    const gr = Math.min(255, Math.round(tr * 0.92 + 20));
+    const gg = Math.min(255, Math.round(tg * 0.92 + 20));
+    const gb = Math.min(255, Math.round(tb * 0.92 + 20));
+    GLOW_PALETTE[c] = `rgba(${gr},${gg},${gb},0.85)`;
   }
 
   // Deterministic pseudo-random helper
@@ -97,6 +119,7 @@
   const eyeU        = new Float32Array(N);
   const eyeV        = new Float32Array(N);
   const isHairEdge  = new Uint8Array(N);
+  const cellColor   = new Uint8Array(N);
 
   // Per-cell deterministic animation seeds
   const seedA       = new Float32Array(N);
@@ -131,6 +154,7 @@
     const hz  = cell[7];
     const uOrEdge = cell[8];
     const vInt    = cell[9];
+    const cIdx    = cell.length > 10 ? cell[10] : 0;
 
     baseX[i]      = (col + 0.5) * CELL_W;
     baseY[i]      = (row + 0.5) * CELL_H;
@@ -140,6 +164,7 @@
     hairWeight[i] = hw;
     hairStrand[i] = hs;
     hairZone[i]   = hz;
+    cellColor[i]  = clamp(cIdx, 0, COLOR_COUNT - 1);
 
     if (reg === R_EYE_L || reg === R_EYE_R) {
       eyeU[i] = uOrEdge / 100;
@@ -171,17 +196,21 @@
     floatHold[i]  = r3 > 0.76 ? (0.14 + (r3 - 0.76) * 0.72) : 0;
   }
 
-  // Pre-allocated bucket draw buffers for main pass (zero per-frame GC)
-  const bucketChar = Array.from({ length: BUCKETS }, () => new Uint8Array(N));
-  const bucketX    = Array.from({ length: BUCKETS }, () => new Float32Array(N));
-  const bucketY    = Array.from({ length: BUCKETS }, () => new Float32Array(N));
-  const bucketCnt  = new Int32Array(BUCKETS);
+  // Pre-allocated linked-list draw buffers for main pass (zero per-frame GC, O(N) over color*lum buckets)
+  const MAX_DRAW   = N + 256;
+  const bucketHead = new Int32Array(TOTAL_BUCKETS);
+  const drawNext   = new Int32Array(MAX_DRAW);
+  const drawChar   = new Uint8Array(MAX_DRAW);
+  const drawX      = new Float32Array(MAX_DRAW);
+  const drawY      = new Float32Array(MAX_DRAW);
+  let drawCnt = 0;
 
-  // Pre-allocated glow pass buffer (only brightest highlights + eye shimmer)
-  const glowChar = new Uint8Array(N);
-  const glowX    = new Float32Array(N);
-  const glowY    = new Float32Array(N);
-  const glowAlpha = new Float32Array(N);
+  // Pre-allocated color-grouped glow pass buffer (brightest highlights + eye shimmer)
+  const glowHead  = new Int32Array(COLOR_COUNT);
+  const glowNext  = new Int32Array(N);
+  const glowChar  = new Uint8Array(N);
+  const glowX     = new Float32Array(N);
+  const glowY     = new Float32Array(N);
   let glowCnt = 0;
 
   // =========================================================================
@@ -456,7 +485,7 @@
 
       // 1) Covered by descending upper eyelid
       if (v < lidTop - 0.19) {
-        return { lum: lidSkinLum, shimmer: 0, isLidSkin: true };
+        return { lum: lidSkinLum, shimmer: 0, isLidSkin: true, isSclera: false };
       }
 
       // 2) Graceful dark eyelash crescent along the moving eyelid edge
@@ -464,12 +493,12 @@
         const edgeDist = Math.abs(v - lidTop) / 0.185;
         // Crisp dark lash arc that preserves the natural almond eye curve when closed
         const lashLum = 8 + edgeDist * edgeDist * 42;
-        return { lum: lashLum, shimmer: 0, isLidSkin: false };
+        return { lum: lashLum, shimmer: 0, isLidSkin: false, isSclera: false };
       }
 
       // 3) Subtle lower lid rise during full blink
       if (b > 0.18 && v > lidBot) {
-        return { lum: clamp(lidSkinLum * 0.90, 58, 185), shimmer: 0, isLidSkin: true };
+        return { lum: clamp(lidSkinLum * 0.90, 58, 185), shimmer: 0, isLidSkin: true, isSclera: false };
       }
 
       // 4) Open eye region: original eye ASCII + smooth cursor-tracked iris/catchlight shift
@@ -515,7 +544,12 @@
         lum *= (1 - shadowNearLid * 0.35 * b);
       }
 
-      return { lum: clamp(lum, 0, 255), shimmer: shimmerStrength, isLidSkin: false };
+      return {
+        lum: clamp(lum, 0, 255),
+        shimmer: shimmerStrength,
+        isLidSkin: false,
+        isSclera: deltaIris < -0.08 || catchAmt > 0.2,
+      };
     }
   };
 
@@ -664,7 +698,9 @@
     const faceBreathX = Math.sin(elapsed * 0.42) * 0.16 * liveRamp;
 
     // Reset per-frame draw buckets
-    bucketCnt.fill(0);
+    bucketHead.fill(-1);
+    glowHead.fill(-1);
+    drawCnt = 0;
     glowCnt = 0;
 
     const scale = camera.scale;
@@ -694,6 +730,7 @@
       let py = by;
       let lum = baseLum[i];
       let charIdx = baseIdx[i];
+      let cIdx = cellColor[i];
       let extraGlow = 0;
 
       // ---- PHASE 1: PORTRAIT MATERIALIZATION ----
@@ -806,8 +843,12 @@
           } else if (res.isLidSkin) {
             const lidStep = clamp(Math.floor(((lum - 48) / 172) * (LID_SKIN_RAMP.length - 1)), 0, LID_SKIN_RAMP.length - 1);
             charIdx = LID_SKIN_RAMP[lidStep];
+            cIdx = SKIN_COLOR_IDX;
           } else {
             charIdx = clamp(Math.floor(Math.pow(lum / 255, 0.92) * (RAMP_LEN - 1)), 1, RAMP_LEN - 1);
+            if (res.isSclera) {
+              cIdx = SCLERA_COLOR_IDX;
+            }
           }
           extraGlow += res.shimmer * 0.78;
         }
@@ -932,26 +973,32 @@
       // Frustum cull (vital for crisp 60 FPS during close-up zoom!)
       if (sx < -24 || sx > vw + 24 || sy < -24 || sy > vh + 24) continue;
 
-      // Assign into monochrome luminance bucket
-      const bIdx = clamp(Math.floor(((lum - 16) / 239) * (BUCKETS - 1)), 0, BUCKETS - 1);
-      const pos = bucketCnt[bIdx]++;
-      bucketChar[bIdx][pos] = charIdx;
-      bucketX[bIdx][pos] = sx;
-      bucketY[bIdx][pos] = sy;
+      // Assign into color + luminance bucket
+      const lIdx = clamp(Math.floor(((lum - 16) / 239) * (LUM_BUCKETS - 1)), 0, LUM_BUCKETS - 1);
+      const bIdx = cIdx * LUM_BUCKETS + lIdx;
+      const dPos = drawCnt++;
+      drawChar[dPos] = charIdx;
+      drawX[dPos] = sx;
+      drawY[dPos] = sy;
+      drawNext[dPos] = bucketHead[bIdx];
+      bucketHead[bIdx] = dPos;
 
-      // Subtle glow contribution for brightest highlights & shimmering eyes
+      // Subtle color-matched glow contribution for brightest highlights & shimmering eyes
       if (lum > 186 || extraGlow > 0.14) {
         const gStrength = clamp(((lum - 180) / 75) * 0.55 + extraGlow, 0.1, 1.0);
-        glowChar[glowCnt] = charIdx;
-        glowX[glowCnt] = sx;
-        glowY[glowCnt] = sy;
-        glowAlpha[glowCnt] = gStrength;
-        glowCnt++;
+        if (gStrength > 0.22) {
+          const gPos = glowCnt++;
+          glowChar[gPos] = charIdx;
+          glowX[gPos] = sx;
+          glowY[gPos] = sy;
+          glowNext[gPos] = glowHead[cIdx];
+          glowHead[cIdx] = gPos;
+        }
       }
     }
 
     // -----------------------------------------------------------------------
-    // PHASE 1 AMBIENT FALLING DIGITAL PARTICLES (fades out cleanly by 5.0s)
+    // PHASE 1 AMBIENT FALLING DIGITAL PARTICLES (fades out cleanly by PHASE1_END)
     // -----------------------------------------------------------------------
     if (elapsed < PHASE1_END + 0.35) {
       const dustFade = smoothstep(0.0, 0.45, elapsed) * (1 - smoothstep(PHASE1_END - 0.9, PHASE1_END + 0.2, elapsed));
@@ -971,11 +1018,14 @@
         const sy = offY + py * scale;
         if (sx < -20 || sx > vw + 20 || sy < -20 || sy > vh + 20) continue;
 
-        const bIdx = clamp(Math.floor(((lum - 16) / 239) * (BUCKETS - 1)), 0, BUCKETS - 1);
-        const pos = bucketCnt[bIdx]++;
-        bucketChar[bIdx][pos] = p.glyphIdx;
-        bucketX[bIdx][pos] = sx;
-        bucketY[bIdx][pos] = sy;
+        const lIdx = clamp(Math.floor(((lum - 16) / 239) * (LUM_BUCKETS - 1)), 0, LUM_BUCKETS - 1);
+        const bIdx = SCLERA_COLOR_IDX * LUM_BUCKETS + lIdx;
+        const dPos = drawCnt++;
+        drawChar[dPos] = p.glyphIdx;
+        drawX[dPos] = sx;
+        drawY[dPos] = sy;
+        drawNext[dPos] = bucketHead[bIdx];
+        bucketHead[bIdx] = dPos;
       }
     }
 
@@ -1009,16 +1059,19 @@
         const lum = (92 + 78 * arc) * strayRamp;
         if (lum < 22) continue;
 
-        const bIdx = clamp(Math.floor(((lum - 16) / 239) * (BUCKETS - 1)), 0, BUCKETS - 1);
-        const pos = bucketCnt[bIdx]++;
-        bucketChar[bIdx][pos] = sp.glyphIdx;
-        bucketX[bIdx][pos] = sx;
-        bucketY[bIdx][pos] = sy;
+        const lIdx = clamp(Math.floor(((lum - 16) / 239) * (LUM_BUCKETS - 1)), 0, LUM_BUCKETS - 1);
+        const bIdx = cellColor[hi] * LUM_BUCKETS + lIdx;
+        const dPos = drawCnt++;
+        drawChar[dPos] = sp.glyphIdx;
+        drawX[dPos] = sx;
+        drawY[dPos] = sy;
+        drawNext[dPos] = bucketHead[bIdx];
+        bucketHead[bIdx] = dPos;
       }
     }
 
     // =======================================================================
-    // RENDER PASS 1: PURE #000000 BACKGROUND + CRISP RETINA ASCII CHARACTERS
+    // RENDER PASS 1: PURE #000000 BACKGROUND + CRISP COLORFUL ASCII CHARACTERS
     // =======================================================================
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#000000';
@@ -1030,20 +1083,18 @@
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    for (let b = 0; b < BUCKETS; b++) {
-      const cnt = bucketCnt[b];
-      if (cnt === 0) continue;
+    for (let b = 0; b < TOTAL_BUCKETS; b++) {
+      let ptr = bucketHead[b];
+      if (ptr === -1) continue;
       ctx.fillStyle = PALETTE[b];
-      const chars = bucketChar[b];
-      const xs = bucketX[b];
-      const ys = bucketY[b];
-      for (let j = 0; j < cnt; j++) {
-        ctx.fillText(RAMP[chars[j]], xs[j], ys[j]);
+      while (ptr !== -1) {
+        ctx.fillText(RAMP[drawChar[ptr]], drawX[ptr], drawY[ptr]);
+        ptr = drawNext[ptr];
       }
     }
 
     // =======================================================================
-    // RENDER PASS 2: SUBTLE SILVER-WHITE BLOOM ON BRIGHTEST CHARACTERS & EYES
+    // RENDER PASS 2: SUBTLE COLOR-MATCHED BLOOM ON BRIGHTEST CHARACTERS & EYES
     // =======================================================================
     if (glowCnt > 0) {
       const gw = glowCanvas.width;
@@ -1056,11 +1107,14 @@
       glowCtx.font = `600 ${gFontSize.toFixed(2)}px "SF Mono", "Menlo", "Consolas", monospace`;
       glowCtx.textAlign = 'center';
       glowCtx.textBaseline = 'middle';
-      glowCtx.fillStyle = 'rgba(236, 244, 255, 0.85)';
 
-      for (let j = 0; j < glowCnt; j++) {
-        if (glowAlpha[j] > 0.22) {
-          glowCtx.fillText(RAMP[glowChar[j]], glowX[j] * gsx, glowY[j] * gsy);
+      for (let c = 0; c < COLOR_COUNT; c++) {
+        let gPtr = glowHead[c];
+        if (gPtr === -1) continue;
+        glowCtx.fillStyle = GLOW_PALETTE[c];
+        while (gPtr !== -1) {
+          glowCtx.fillText(RAMP[glowChar[gPtr]], glowX[gPtr] * gsx, glowY[gPtr] * gsy);
+          gPtr = glowNext[gPtr];
         }
       }
 
